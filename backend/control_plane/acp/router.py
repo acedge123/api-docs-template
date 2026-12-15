@@ -197,7 +197,9 @@ def create_manage_router(
         # No scoped keys yet; treat all valid tokens as full control-plane access.
         # Include all standard scopes for now (can be made configurable later)
         scopes = ["manage.read", "manage.domain", "manage.governance"]
-        api_key_id = token.key
+        # DRF issues one token per user. Use a stable owner identifier for
+        # governance and audit, and keep the bearer secret in authentication.
+        api_key_id = f"drf-user:{user.pk}"
         return True, local_tenant_id, api_key_id, scopes, user, tenant_uuid
 
     def router(request_body: Dict, meta: Dict) -> Dict:
