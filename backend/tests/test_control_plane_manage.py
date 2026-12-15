@@ -1,13 +1,90 @@
 import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 from django.contrib.auth import get_user_model
 from rest_framework.authtoken.models import Token
 
+from control_plane.acp.router import create_manage_router
+from control_plane.acp.types import ActionDef, Pack
+from control_plane.control_plane_adapter import AuthorizationResponse
+from control_plane.models import UserTenantMapping
+from control_plane.repo_b_audit_adapter import RepoBAuditAdapter
+
 
 @pytest.mark.api
 @pytest.mark.views
 class TestControlPlaneManage:
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_governance_uses_non_secret_actor_identifier(self, db, monkeypatch, dry_run):
+        user = get_user_model().objects.create_user(username="acp_actor_test")
+        token = Token.objects.get(user=user)
+        UserTenantMapping.objects.create(user=user, tenant_uuid=str(uuid4()))
+        audit_post = Mock()
+        monkeypatch.setattr("control_plane.repo_b_audit_adapter.requests.post", audit_post)
+        governance = Mock()
+        governance.authorize.return_value = AuthorizationResponse(
+            "decision-test", "allow", "test"
+        )
+        governance.get_usage.return_value = SimpleNamespace(
+            tier="paid", calls_used=0, calls_limit=100
+        )
+        handler = Mock(return_value={"data": {"preview": dry_run}})
+        action = "domain.leadscoring.leads.create"
+        router = create_manage_router(
+            audit_adapter=RepoBAuditAdapter(
+                governance_url="https://governance.example",
+                kernel_api_key="synthetic-kernel-key",
+            ),
+            idempotency_adapter=None,
+            rate_limit_adapter=None,
+            ceilings_adapter=None,
+            bindings={},
+            packs=[
+                Pack(
+                    name="leadscoring",
+                    actions=[
+                        ActionDef(
+                            name=action,
+                            scope="manage.domain",
+                            description="Test scoring",
+                            params_schema={},
+                            supports_dry_run=True,
+                        )
+                    ],
+                    handlers={action: handler},
+                )
+            ],
+            control_plane=governance,
+        )
+
+        result = router(
+            {"action": action, "dry_run": dry_run},
+            {"request": SimpleNamespace(headers={"X-API-Key": token.key})},
+        )
+
+        assert result["ok"] is True
+        assert token.key not in json.dumps(result)
+        actor_id = f"drf-user:{user.pk}"
+        assert handler.call_args.args[1]["api_key_id"] == actor_id
+        audit_post.assert_called_once()
+        audit_payload = audit_post.call_args.kwargs["json"]
+        assert audit_payload["actor"] == {"type": "api_key", "id": actor_id}
+        assert token.key not in json.dumps(audit_payload)
+        if dry_run:
+            governance.authorize.assert_not_called()
+        else:
+            governance.authorize.assert_called_once()
+            authorization_payload = governance.authorize.call_args.args[0].to_dict()
+            assert authorization_payload["actor"] == {
+                "type": "api_key",
+                "id": actor_id,
+                "api_key_id": actor_id,
+            }
+            assert token.key not in json.dumps(authorization_payload)
+
     def test_meta_actions_ok(self, client, db):
         user = get_user_model().objects.create_user(username="acp_test", password="pw")
         token = Token.objects.get(user=user)
